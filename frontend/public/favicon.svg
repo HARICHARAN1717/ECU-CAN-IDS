@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0f766e"/>
+      <stop offset="0.55" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#7c3aed"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="14" y1="35" x2="50" y2="35" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a7f3d0"/>
+      <stop offset="0.5" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#bfdbfe"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#07111f"/>
+  <path d="M18 15h28l8 8v26H10V23l8-8z" fill="url(#bg)"/>
+  <path d="M18 15h28l8 8v6H10v-6l8-8z" fill="#ffffff" opacity="0.16"/>
+  <path d="M18 42h28M18 23h28" stroke="#07111f" stroke-width="4" stroke-linecap="round" opacity="0.32"/>
+  <path d="M16 35h8l4-8 7 16 5-10h8" fill="none" stroke="url(#pulse)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="18" cy="23" r="3" fill="#dcfce7"/>
+  <circle cx="46" cy="23" r="3" fill="#dbeafe"/>
+  <path d="M47 16l7 7h-7z" fill="#e0e7ff" opacity="0.9"/>
+</svg>
