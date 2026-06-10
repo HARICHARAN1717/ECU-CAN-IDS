@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import {
   Activity,
   AlertTriangle,
+  Bot,
+  BrainCircuit,
   BriefcaseBusiness,
   Car,
   CheckCircle2,
@@ -13,22 +15,28 @@ import {
   Gauge,
   Info,
   ListChecks,
+  Mic,
+  MicOff,
   Moon,
   PieChart,
   Play,
   Radar,
   RefreshCw,
   Search,
+  Send,
   Server,
   ShieldCheck,
   Sun,
   Timer,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react";
 import CarTopology from "./CarTopology.jsx";
 import "./styles.css";
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const WS_BASE_URL = (import.meta.env.VITE_WS_BASE_URL || API_BASE_URL.replace(/^http/, "ws")).replace(/\/$/, "");
 const SCENARIOS = ["mixed", "normal", "dos", "fuzzy", "rpm", "gear"];
 const ATTACK_TYPES = ["DoS", "Fuzzy", "RPM Spoofing", "Gear Spoofing"];
 const ECU_TYPES = ["Gateway ECU", "Vehicle Network", "Engine ECU", "Transmission ECU"];
@@ -36,7 +44,14 @@ const SEVERITIES = ["critical", "high", "medium"];
 const MAX_FRAMES = 80;
 const MAX_ALERTS = 12;
 const MAX_HISTORY = 80;
+const MAX_DINGU_MESSAGES = 20;
 const CHART_COLORS = ["#2a8bb0", "#c73535", "#2d8a58", "#c88924", "#6657a8", "#526271"];
+const DINGU_QUICK_PROMPTS = [
+  "How do I run the project?",
+  "Explain the current risk",
+  "What dataset trained the model?",
+  "How should I demo this?",
+];
 const SCENARIO_PRESETS = [
   {
     name: "Baseline",
@@ -99,7 +114,7 @@ const DEMO_GUIDE_STEPS = [
 const SCENARIO_INSIGHTS = {
   normal: {
     title: "Normal Baseline",
-    expectedAttack: "No malicious attack",
+    expectedAttack: "Clean baseline traffic",
     expectedEcu: "No ECU under attack",
     expectedRisk: "Low",
     note: "Use this to prove the dashboard can process benign CAN traffic without raising false alerts.",
@@ -204,12 +219,40 @@ function emptyHistoryStats() {
   };
 }
 
+function emptyAiSummary() {
+  return {
+    status: "idle",
+    headline: "AI analyst is waiting for evidence.",
+    assessment: "Run a scenario or refresh stored history to generate an incident assessment.",
+    confidence_note: "No evidence has been analyzed yet.",
+    dominant_attack: "None",
+    primary_ecu: "None",
+    recommended_actions: [],
+    evidence_used: 0,
+    filters: {},
+  };
+}
+
+function initialDinguMessages() {
+  return [
+    {
+      role: "assistant",
+      text: "Hi, I am Dingu. I answer questions about this CAN IDS project: setup, dataset, model, scenarios, risk, evidence, exports, APIs, and the demo flow.",
+    },
+  ];
+}
+
 function websocketUrl(scenario, speed, limit) {
-  return `ws://127.0.0.1:8000/ws/can?scenario=${scenario}&speed=${speed}&limit=${limit}`;
+  return `${WS_BASE_URL}/ws/can?scenario=${scenario}&speed=${speed}&limit=${limit}`;
+}
+
+function apiUrl(path) {
+  return `${API_BASE_URL}${path}`;
 }
 
 function App() {
   const [theme, setTheme] = useState("light");
+  const [view, setView] = useState("launch");
   const [scenario, setScenario] = useState("mixed");
   const [speed, setSpeed] = useState(30);
   const [limit, setLimit] = useState(300);
@@ -223,6 +266,7 @@ function App() {
   const [attackHistory, setAttackHistory] = useState([]);
   const [selectedEvidence, setSelectedEvidence] = useState(null);
   const [historyStats, setHistoryStats] = useState(null);
+  const [aiSummary, setAiSummary] = useState(emptyAiSummary);
   const [systemStatus, setSystemStatus] = useState({
     api: "checking",
     phase: "unknown",
@@ -241,7 +285,14 @@ function App() {
     search: "",
   });
   const [reportStatus, setReportStatus] = useState("");
+  const [dinguOpen, setDinguOpen] = useState(false);
+  const [dinguInput, setDinguInput] = useState("");
+  const [dinguMessages, setDinguMessages] = useState(initialDinguMessages);
+  const [dinguListening, setDinguListening] = useState(false);
+  const [dinguVoiceStatus, setDinguVoiceStatus] = useState("");
   const socketRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const autoOpenImpactRef = useRef(false);
 
   const attackRate = useMemo(() => {
     if (stats.total === 0) return "0.0";
@@ -249,6 +300,10 @@ function App() {
   }, [stats]);
 
   const triage = useMemo(() => buildTriage(risk, alerts[0], historyStats), [risk, alerts, historyStats]);
+  const vehicleIntelligence = useMemo(
+    () => buildVehicleIntelligence(alerts[0], risk, status),
+    [alerts, risk, status],
+  );
   const sessionSummary = useMemo(
     () => buildSessionSummary(stats, alerts, peakRisk, status),
     [stats, alerts, peakRisk, status],
@@ -274,8 +329,11 @@ function App() {
   useEffect(() => {
     fetchSystemStatus();
     fetchAttackHistory();
+    fetchAiSummary();
     return () => {
       socketRef.current?.close();
+      recognitionRef.current?.stop();
+      window.speechSynthesis?.cancel();
     };
   }, []);
 
@@ -283,9 +341,9 @@ function App() {
     setSystemStatus((current) => ({ ...current, api: "checking", error: "" }));
     try {
       const [healthResponse, scenariosResponse, modelResponse] = await Promise.all([
-        fetch("http://127.0.0.1:8000/health"),
-        fetch("http://127.0.0.1:8000/api/scenarios"),
-        fetch("http://127.0.0.1:8000/api/model"),
+        fetch(apiUrl("/health")),
+        fetch(apiUrl("/api/scenarios")),
+        fetch(apiUrl("/api/model")),
       ]);
       if (!healthResponse.ok || !scenariosResponse.ok || !modelResponse.ok) {
         throw new Error("Backend status request failed");
@@ -330,8 +388,8 @@ function App() {
       const statsQuery = new URLSearchParams(query);
       statsQuery.delete("limit");
       const [eventsResponse, statsResponse] = await Promise.all([
-        fetch(`http://127.0.0.1:8000/api/attacks?${query}`),
-        fetch(`http://127.0.0.1:8000/api/attacks/stats?${statsQuery}`),
+        fetch(apiUrl(`/api/attacks?${query}`)),
+        fetch(apiUrl(`/api/attacks/stats?${statsQuery}`)),
       ]);
       if (eventsResponse.ok) setAttackHistory(await eventsResponse.json());
       if (statsResponse.ok) setHistoryStats(await statsResponse.json());
@@ -340,11 +398,32 @@ function App() {
     }
   }
 
+  async function fetchAiSummary() {
+    try {
+      const query = attackQuery(50);
+      const response = await fetch(apiUrl(`/api/ai/incident-summary?${query}`));
+      if (!response.ok) throw new Error("AI analyst request failed");
+      setAiSummary(await response.json());
+    } catch (error) {
+      setAiSummary({
+        ...emptyAiSummary(),
+        status: "offline",
+        headline: "AI analyst is unavailable.",
+        assessment: error.message,
+      });
+    }
+  }
+
+  function refreshHistoryAndAi() {
+    fetchAttackHistory();
+    fetchAiSummary();
+  }
+
   async function exportAttackReport(format) {
     setReportStatus("Preparing report...");
     try {
       const query = attackQuery(250);
-      const response = await fetch(`http://127.0.0.1:8000/api/attacks/report?${query}`);
+      const response = await fetch(apiUrl(`/api/attacks/report?${query}`));
       if (!response.ok) throw new Error("Report request failed");
       const report = await response.json();
       const timestamp = new Date().toISOString().replaceAll(":", "-");
@@ -369,11 +448,12 @@ function App() {
 
     setReportStatus("Clearing stored history...");
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/attacks", { method: "DELETE" });
+      const response = await fetch(apiUrl("/api/attacks"), { method: "DELETE" });
       if (!response.ok) throw new Error("Clear history request failed");
       const result = await response.json();
       setAttackHistory([]);
       setHistoryStats(emptyHistoryStats());
+      setAiSummary(emptyAiSummary());
       setSelectedEvidence(null);
       setReportStatus(`Cleared ${result.deleted_events} stored events`);
     } catch (error) {
@@ -395,12 +475,20 @@ function App() {
     setSelectedEvidence(null);
   }
 
-  function startStream() {
+  function startStream(options = {}) {
+    const runScenario = options.scenario || scenario;
+    const runSpeed = options.speed || speed;
+    const runLimit = options.limit || limit;
+
     socketRef.current?.close();
+    autoOpenImpactRef.current = Boolean(options.autoOpenImpact);
+    setScenario(runScenario);
+    setSpeed(runSpeed);
+    setLimit(runLimit);
     resetStreamState();
     setStatus("connecting");
 
-    const socket = new WebSocket(websocketUrl(scenario, speed, limit));
+    const socket = new WebSocket(websocketUrl(runScenario, runSpeed, runLimit));
     socketRef.current = socket;
 
     socket.onopen = () => setStatus("connected");
@@ -416,6 +504,7 @@ function App() {
       if (event.event === "stream_complete") {
         setStatus("complete");
         fetchAttackHistory();
+        fetchAiSummary();
         socket.close();
       }
 
@@ -427,6 +516,7 @@ function App() {
 
   function stopStream() {
     socketRef.current?.close();
+    autoOpenImpactRef.current = false;
     setStatus("disconnected");
   }
 
@@ -437,6 +527,15 @@ function App() {
     setLimit(preset.limit);
     resetStreamState();
     setStatus("disconnected");
+  }
+
+  function runPreset(preset) {
+    startStream({
+      scenario: preset.scenario,
+      speed: preset.speed,
+      limit: preset.limit,
+      autoOpenImpact: true,
+    });
   }
 
   function handleFrame(event) {
@@ -462,17 +561,288 @@ function App() {
     }));
 
     if (isAttack) {
+      if (autoOpenImpactRef.current) {
+        autoOpenImpactRef.current = false;
+        window.setTimeout(() => setView("impact"), 850);
+      }
       setAlerts((current) => [{ frame, analysis }, ...current].slice(0, MAX_ALERTS));
       if (storedEvent) {
         if (eventMatchesHistoryFilters(storedEvent, historyFilters)) {
           setAttackHistory((current) => [storedEvent, ...current].slice(0, MAX_HISTORY));
           fetchAttackHistory();
+          fetchAiSummary();
         }
       }
     }
   }
 
+  function buildDinguContext() {
+    return {
+      status,
+      scenario,
+      speed,
+      limit,
+      stats,
+      risk,
+      alerts,
+      historyStats,
+      systemStatus,
+      aiSummary,
+      selectedEvidence,
+    };
+  }
+
+  function submitDinguQuestion(rawQuestion, options = {}) {
+    const question = rawQuestion.trim();
+    if (!question) return;
+
+    const answer = answerDinguQuestion(question, buildDinguContext());
+    setDinguMessages((current) =>
+      [
+        ...current,
+        { role: "user", text: question },
+        { role: "assistant", text: answer },
+      ].slice(-MAX_DINGU_MESSAGES),
+    );
+    setDinguInput("");
+    if (options.speak) {
+      speakDinguAnswer(answer);
+    } else {
+      window.speechSynthesis?.cancel();
+    }
+  }
+
+  function askDingu(event) {
+    event.preventDefault();
+    submitDinguQuestion(dinguInput);
+  }
+
+  function askDinguQuickPrompt(prompt) {
+    setDinguOpen(true);
+    submitDinguQuestion(prompt);
+  }
+
+  function startDinguVoiceInput() {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setDinguVoiceStatus("Voice input is not supported in this browser.");
+      return;
+    }
+
+    recognitionRef.current?.stop();
+    const recognition = new SpeechRecognition();
+    recognitionRef.current = recognition;
+    recognition.lang = "en-US";
+    recognition.continuous = false;
+    recognition.interimResults = false;
+
+    recognition.onstart = () => {
+      setDinguOpen(true);
+      setDinguListening(true);
+      setDinguVoiceStatus("Listening...");
+    };
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .map((result) => result[0]?.transcript || "")
+        .join(" ")
+        .trim();
+      if (transcript) {
+        setDinguVoiceStatus("");
+        setDinguInput(transcript);
+        submitDinguQuestion(transcript, { speak: true });
+      }
+    };
+    recognition.onerror = () => {
+      setDinguVoiceStatus("Voice input failed. Try again or type your question.");
+    };
+    recognition.onend = () => {
+      setDinguListening(false);
+    };
+    recognition.start();
+  }
+
+  function stopDinguVoiceInput() {
+    recognitionRef.current?.stop();
+    setDinguListening(false);
+    setDinguVoiceStatus("");
+  }
+
+  function clearDingu() {
+    window.speechSynthesis?.cancel();
+    setDinguMessages(initialDinguMessages());
+    setDinguInput("");
+    setDinguVoiceStatus("");
+  }
+
   const isConnected = status === "connected";
+
+  if (view === "launch") {
+    return (
+      <LaunchScreen
+        theme={theme}
+        status={status}
+        systemStatus={systemStatus}
+        selectedScenario={scenario}
+        selectedSpeed={speed}
+        selectedLimit={limit}
+        presets={SCENARIO_PRESETS}
+        onThemeToggle={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+        onSelectPreset={applyPreset}
+        onRunPreset={runPreset}
+        onRunCustom={() => startStream({ autoOpenImpact: true })}
+        onScenarioChange={setScenario}
+        onSpeedChange={setSpeed}
+        onLimitChange={setLimit}
+        onOpenDashboard={() => setView("dashboard")}
+        stats={stats}
+        risk={risk}
+        alerts={alerts}
+      />
+    );
+  }
+
+  if (view === "impact") {
+    return (
+      <main className="app-shell impact-shell">
+        <section className="topbar impact-topbar">
+          <div>
+            <div className="eyebrow">Live Attack Impact View</div>
+            <h1>Vehicle part under attack</h1>
+          </div>
+          <div className="topbar-actions">
+            <button className="secondary-button" onClick={() => setView("launch")}>
+              Attack Start Page
+            </button>
+            <button className="secondary-button" onClick={() => setView("dashboard")}>
+              Full Dashboard
+            </button>
+            <button
+              className="theme-toggle"
+              onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+              title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+            >
+              {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+              <span>{theme === "dark" ? "Light" : "Dark"}</span>
+            </button>
+            <div className={`connection ${status}`}>
+              {isConnected ? <Wifi size={18} /> : <WifiOff size={18} />}
+              <span>{status}</span>
+            </div>
+          </div>
+        </section>
+
+        <section className="impact-command-strip">
+          <div>
+            <span>Scenario running</span>
+            <strong>{scenarioInsight.title}</strong>
+            <p>{scenarioInsight.note}</p>
+          </div>
+          <div className="impact-actions">
+            <button className="primary-button" onClick={() => startStream()} disabled={isConnected}>
+              <Play size={18} />
+              Run Again
+            </button>
+            <button className="secondary-button" onClick={stopStream}>
+              <CircleStop size={18} />
+              Stop
+            </button>
+          </div>
+        </section>
+
+        <section className="metrics-grid">
+          <Metric icon={<Activity />} label="Frames" value={stats.total} />
+          <Metric icon={<AlertTriangle />} label="Attacks" value={stats.attacks} danger />
+          <Metric icon={<Gauge />} label="Risk" value={`${risk.score} / ${risk.level}`} danger={risk.score >= 60} />
+          <Metric icon={<Cpu />} label="Affected ECU" value={lastAnalysis?.affected_ecu || "Waiting"} />
+        </section>
+
+        <VehicleIntelligencePanel intelligence={vehicleIntelligence} />
+
+        <section className="panel topology-panel immersive-topology-panel">
+          <div className="panel-title">
+            <Car size={18} />
+            Realistic Attack Mapping
+          </div>
+          <CarTopology
+            activeEcu={lastAnalysis?.affected_ecu}
+            attackType={lastAnalysis?.prediction}
+            attackEvents={alerts}
+          />
+        </section>
+
+        <section className="impact-lower-grid">
+          <section className={`panel triage-panel ${triage.priority.toLowerCase()}`}>
+            <div className="panel-title">
+              <ListChecks size={18} />
+              What is being attacked
+            </div>
+            <div className="triage-layout compact-impact">
+              <div className="triage-summary">
+                <span className="triage-label">Latest Attack</span>
+                <strong>{triage.attackType}</strong>
+                <p>{triage.summary}</p>
+              </div>
+              <div className="triage-facts">
+                <TriageFact label="Affected ECU" value={triage.affectedEcu} />
+                <TriageFact label="Model Confidence" value={triage.confidence} />
+                <TriageFact label="Decision Margin" value={triage.margin} />
+              </div>
+              <ol className="triage-actions">
+                {triage.actions.slice(0, 4).map((action) => (
+                  <li key={action}>{action}</li>
+                ))}
+              </ol>
+            </div>
+          </section>
+
+          <section className="panel timeline-panel">
+            <div className="panel-title">
+              <Timer size={18} />
+              Attack Timeline
+            </div>
+            <div className="timeline-list">
+              {alerts.length === 0 ? (
+                <div className="empty-state">Start or wait for malicious frames to see the affected car part.</div>
+              ) : (
+                alerts.slice(0, 5).map((alert, index) => (
+                  <button
+                    className="timeline-item"
+                    key={`${alert.frame.sequence}-${index}`}
+                    onClick={() => setSelectedEvidence(evidenceFromAlert(alert))}
+                  >
+                    <div className="timeline-marker">{alerts.length - index}</div>
+                    <div>
+                      <strong>{alert.analysis.prediction}</strong>
+                      <span>
+                        CAN {alert.frame.can_id} / {alert.analysis.affected_ecu} / {formatConfidence(alert.analysis.confidence)}
+                      </span>
+                      <p>{alert.analysis.car_part}: {alert.analysis.mitigation}</p>
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          </section>
+        </section>
+
+        <DinguAssistant
+          open={dinguOpen}
+          messages={dinguMessages}
+          input={dinguInput}
+          onToggle={() => setDinguOpen((current) => !current)}
+          onClose={() => setDinguOpen(false)}
+          onInput={setDinguInput}
+          onSubmit={askDingu}
+          onQuickPrompt={askDinguQuickPrompt}
+          onClear={clearDingu}
+          onVoiceInput={dinguListening ? stopDinguVoiceInput : startDinguVoiceInput}
+          listening={dinguListening}
+          voiceStatus={dinguVoiceStatus}
+          status={`${status} / ${scenario} / risk ${risk.score}`}
+        />
+      </main>
+    );
+  }
 
   return (
     <main className="app-shell">
@@ -489,6 +859,12 @@ function App() {
           >
             {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
             <span>{theme === "dark" ? "Light" : "Dark"}</span>
+          </button>
+          <button className="secondary-button" onClick={() => setView("launch")}>
+            Start Page
+          </button>
+          <button className="secondary-button" onClick={() => setView("impact")}>
+            Impact View
           </button>
           <div className={`connection ${status}`}>
             {isConnected ? <Wifi size={18} /> : <WifiOff size={18} />}
@@ -721,6 +1097,43 @@ function App() {
               <li key={action}>{action}</li>
             ))}
           </ol>
+        </div>
+      </section>
+
+      <VehicleIntelligencePanel intelligence={vehicleIntelligence} compact />
+
+      <section className="panel ai-analyst-panel">
+        <div className="panel-title">
+          <BrainCircuit size={18} />
+          AI Incident Analyst
+        </div>
+        <div className="ai-analyst-layout">
+          <div className="ai-analyst-summary">
+            <span>{aiSummary.status}</span>
+            <strong>{aiSummary.headline}</strong>
+            <p>{aiSummary.assessment}</p>
+          </div>
+          <div className="ai-analyst-facts">
+            <TriageFact label="Evidence Used" value={aiSummary.evidence_used} />
+            <TriageFact label="Dominant Attack" value={aiSummary.dominant_attack} />
+            <TriageFact label="Primary ECU" value={aiSummary.primary_ecu} />
+          </div>
+          <div className="ai-analyst-actions">
+            <strong>Recommended Next Actions</strong>
+            {(aiSummary.recommended_actions || []).length === 0 ? (
+              <span>Refresh after stored evidence is available.</span>
+            ) : (
+              aiSummary.recommended_actions.map((action) => <span key={action}>{action}</span>)
+            )}
+          </div>
+          <div className="ai-analyst-note">
+            <strong>Confidence Note</strong>
+            <p>{aiSummary.confidence_note}</p>
+            <button className="secondary-button" onClick={fetchAiSummary}>
+              <RefreshCw size={18} />
+              Refresh
+            </button>
+          </div>
         </div>
       </section>
 
@@ -966,7 +1379,7 @@ function App() {
               />
             </span>
           </label>
-          <button className="secondary-button" onClick={fetchAttackHistory}>
+          <button className="secondary-button" onClick={refreshHistoryAndAi}>
             <RefreshCw size={18} />
             Apply
           </button>
@@ -1081,6 +1494,299 @@ function App() {
           </div>
         </section>
       </details>
+
+      <DinguAssistant
+        open={dinguOpen}
+        messages={dinguMessages}
+        input={dinguInput}
+        onToggle={() => setDinguOpen((current) => !current)}
+        onClose={() => setDinguOpen(false)}
+        onInput={setDinguInput}
+        onSubmit={askDingu}
+        onQuickPrompt={askDinguQuickPrompt}
+        onClear={clearDingu}
+        onVoiceInput={dinguListening ? stopDinguVoiceInput : startDinguVoiceInput}
+        listening={dinguListening}
+        voiceStatus={dinguVoiceStatus}
+        status={`${status} / ${scenario} / risk ${risk.score}`}
+      />
+    </main>
+  );
+}
+
+function VehicleIntelligencePanel({ intelligence, compact = false }) {
+  return (
+    <section className={compact ? "panel intelligence-panel compact" : "panel intelligence-panel"}>
+      <div className="panel-title">
+        <BrainCircuit size={18} />
+        Vehicle Impact Intelligence
+      </div>
+
+      <div className="intel-hero">
+        <div className="intel-summary-block">
+          <span>{intelligence.detectionStatus}</span>
+          <strong>{intelligence.attackName}</strong>
+          <p>{intelligence.executiveSummary}</p>
+        </div>
+        <div className="intel-fact-grid">
+          <IntelFact label="Category" value={intelligence.category} />
+          <IntelFact label="Severity" value={intelligence.severity} danger={["High", "Critical"].includes(intelligence.severity)} />
+          <IntelFact label="Confidence" value={intelligence.confidence} />
+          <IntelFact label="Timestamp" value={intelligence.timestamp} />
+        </div>
+      </div>
+
+      <div className="intel-score-grid">
+        {intelligence.scores.map((score) => (
+          <article className="threat-ring-card" key={score.label}>
+            <div className="threat-ring" style={{ "--score": `${score.value}%` }}>
+              <span>{score.value}</span>
+            </div>
+            <strong>{score.label}</strong>
+            <small>/100</small>
+          </article>
+        ))}
+      </div>
+
+      <div className="intel-grid">
+        <article className="intel-card impact-analysis-card">
+          <span>Impact Analysis</span>
+          <strong>{intelligence.affectedComponent}</strong>
+          <div className="impact-facts">
+            <IntelFact label="Affected ECU" value={intelligence.affectedEcu} />
+            <IntelFact label="Operational Risk" value={intelligence.operationalRisk} />
+            <IntelFact label="Safety Risk" value={intelligence.safetyRisk} danger={intelligence.safetyRisk === "Critical"} />
+            <IntelFact label="Impact Level" value={`${intelligence.impactLevel}%`} danger={intelligence.impactLevel >= 80} />
+          </div>
+          <ul>
+            {intelligence.effects.map((effect) => (
+              <li key={effect}>{effect}</li>
+            ))}
+          </ul>
+        </article>
+
+        <article className="intel-card progression-card">
+          <span>Attack Progression Simulation</span>
+          <div className="progression-timeline">
+            {intelligence.progression.map((stage, index) => (
+              <div className={stage.active ? "progression-stage active" : "progression-stage"} key={stage.title}>
+                <i>{index + 1}</i>
+                <div>
+                  <strong>{stage.title}</strong>
+                  <small>{stage.detail}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        </article>
+
+        <article className="intel-card explanation-card">
+          <span>How It Happened</span>
+          <p>{intelligence.explanation}</p>
+          <span>What Happens Next</span>
+          <ul>
+            {intelligence.futureImpact.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </article>
+
+        <article className="intel-card response-card">
+          <span>Countermeasures</span>
+          <ul>
+            {intelligence.countermeasures.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+          <span>Recovery Actions</span>
+          <ul>
+            {intelligence.recovery.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </article>
+      </div>
+    </section>
+  );
+}
+
+function IntelFact({ label, value, danger = false }) {
+  return (
+    <div className={danger ? "intel-fact danger" : "intel-fact"}>
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+function LaunchScreen({
+  theme,
+  status,
+  systemStatus,
+  selectedScenario,
+  selectedSpeed,
+  selectedLimit,
+  presets,
+  onThemeToggle,
+  onSelectPreset,
+  onRunPreset,
+  onRunCustom,
+  onScenarioChange,
+  onSpeedChange,
+  onLimitChange,
+  onOpenDashboard,
+  stats,
+  risk,
+  alerts,
+}) {
+  const selectedInsight = SCENARIO_INSIGHTS[selectedScenario] || SCENARIO_INSIGHTS.mixed;
+  const latestAttack = alerts[0]?.analysis;
+
+  return (
+    <main className="launch-shell">
+      <section className="launch-hero">
+        <div className="launch-copy">
+          <div className="eyebrow">Automotive CAN IDS Lab</div>
+          <h1>Choose an attack. Watch the car part get hit.</h1>
+          <p>
+            Start from a realistic attack scenario first. The next screen maps the detected attack type to
+            the affected ECU and vehicle part before you enter the full analyst dashboard.
+          </p>
+          <div className="launch-status-row">
+            <div className={`connection ${status}`}>
+              {status === "connected" ? <Wifi size={18} /> : <WifiOff size={18} />}
+              <span>{status}</span>
+            </div>
+            <button className="theme-toggle" onClick={onThemeToggle}>
+              {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+              <span>{theme === "dark" ? "Light" : "Dark"}</span>
+            </button>
+          </div>
+
+          <div className={`launch-run-monitor ${alerts.length > 0 ? "attack-detected" : ""}`}>
+            <div>
+              <span>Frames Scanned</span>
+              <strong>{stats.total}</strong>
+            </div>
+            <div>
+              <span>Attacks Found</span>
+              <strong>{stats.attacks}</strong>
+            </div>
+            <div>
+              <span>Risk</span>
+              <strong>{risk.score} / {risk.level}</strong>
+            </div>
+            <div>
+              <span>Latest Target</span>
+              <strong>{latestAttack?.car_part || selectedInsight.expectedEcu}</strong>
+            </div>
+          </div>
+          {status === "connected" ? (
+            <div className="launch-flow-note">
+              Attack stream is running on this page. After the first malicious frame is detected, the next page opens with the affected car part and revolving 3D vehicle view.
+            </div>
+          ) : null}
+        </div>
+
+        <div className="launch-car-stage" aria-hidden="true">
+          <div className="launch-car-shadow" />
+          <div className="launch-car-model">
+            <img className="launch-car-photo" src="/models/bmw-m4-black.png" alt="" />
+            <span className="launch-hotspot gateway">Gateway</span>
+            <span className="launch-hotspot engine">Engine</span>
+            <span className="launch-hotspot transmission">Gearbox</span>
+            <span className="launch-hotspot network">CAN</span>
+          </div>
+        </div>
+      </section>
+
+      <section className="launch-grid">
+        <section className="launch-panel attack-picker">
+          <div className="panel-title">
+            <Radar size={18} />
+            Run An Attack
+          </div>
+          <div className="launch-preset-grid">
+            {presets.map((preset) => {
+              const active =
+                preset.scenario === selectedScenario &&
+                preset.speed === selectedSpeed &&
+                preset.limit === selectedLimit;
+              const insight = SCENARIO_INSIGHTS[preset.scenario] || SCENARIO_INSIGHTS.mixed;
+              return (
+                <article className={active ? "launch-preset active" : "launch-preset"} key={preset.name}>
+                  <button type="button" onClick={() => onSelectPreset(preset)}>
+                    <span>{preset.name}</span>
+                    <strong>{insight.expectedAttack}</strong>
+                    <small>{insight.expectedEcu}</small>
+                  </button>
+                  <button className="primary-button" type="button" onClick={() => onRunPreset(preset)}>
+                    <Play size={17} />
+                    Run
+                  </button>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="launch-panel launch-custom">
+          <div className="panel-title">
+            <Gauge size={18} />
+            Custom Run
+          </div>
+          <div className="launch-controls">
+            <label>
+              Scenario
+              <select value={selectedScenario} onChange={(event) => onScenarioChange(event.target.value)}>
+                {SCENARIOS.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Speed
+              <input
+                type="number"
+                min="1"
+                max="500"
+                value={selectedSpeed}
+                onChange={(event) => onSpeedChange(Number(event.target.value))}
+              />
+            </label>
+            <label>
+              Limit
+              <input
+                type="number"
+                min="1"
+                max="10000"
+                value={selectedLimit}
+                onChange={(event) => onLimitChange(Number(event.target.value))}
+              />
+            </label>
+            <button className="primary-button" onClick={onRunCustom}>
+              <Play size={18} />
+              Run Attack
+            </button>
+            <button className="secondary-button" onClick={onOpenDashboard}>
+              Open Full Dashboard
+            </button>
+          </div>
+          <div className="launch-insight-card">
+            <span>{selectedScenario}</span>
+            <strong>{selectedInsight.title}</strong>
+            <p>{selectedInsight.note}</p>
+            <div>
+              <b>Attack:</b> {selectedInsight.expectedAttack}
+            </div>
+            <div>
+              <b>Car target:</b> {selectedInsight.expectedEcu}
+            </div>
+          </div>
+        </section>
+      </section>
     </main>
   );
 }
@@ -1221,6 +1927,207 @@ function eventMatchesHistoryFilters(event, filters) {
   ]
     .filter(Boolean)
     .some((value) => String(value).toLowerCase().includes(search));
+}
+
+function buildVehicleIntelligence(latestAlert, risk, status) {
+  const analysis = latestAlert?.analysis || {};
+  const frame = latestAlert?.frame || {};
+  const profile = attackProfile(analysis.prediction, analysis.affected_ecu);
+  const detected = Boolean(latestAlert);
+  const confidence = detected ? formatConfidence(analysis.confidence) : "Not available";
+  const timestamp = detected ? formatAttackTimestamp(frame.timestamp) : "Waiting for simulation";
+  const riskBase = Math.max(Number(risk.score || 0), detected ? profile.baseScore : 0);
+  const technical = clampScore(Math.round(riskBase + profile.technicalBias));
+  const safety = clampScore(Math.round(riskBase + profile.safetyBias));
+  const operational = clampScore(Math.round(riskBase + profile.operationalBias));
+  const overall = clampScore(Math.round((technical + safety + operational) / 3));
+  const detectionStatus = detected
+    ? overall >= 80
+      ? "Detected / Containment Required"
+      : "Detected / Under Investigation"
+    : status === "connected"
+      ? "Monitoring CAN Traffic"
+      : "Ready";
+
+  return {
+    attackName: detected ? profile.attackName : "No active attack simulation",
+    category: detected ? profile.category : "Simulated IDS Monitoring",
+    detectionStatus,
+    severity: detected ? titleCase(analysis.severity || profile.severity) : "Low",
+    confidence,
+    timestamp,
+    affectedEcu: detected ? profile.affectedEcu : "No ECU under attack",
+    affectedComponent: detected ? profile.component : "Vehicle digital twin healthy",
+    operationalRisk: riskLabel(operational),
+    safetyRisk: riskLabel(safety),
+    impactLevel: overall,
+    effects: detected ? profile.effects : ["Vehicle systems are nominal", "No malicious CAN pattern is active", "IDS is ready to classify incoming frames"],
+    explanation: detected
+      ? `The simulated ${profile.category.toLowerCase()} attack produced abnormal CAN behavior targeting ${profile.affectedEcu}. The IDS classified the malicious pattern as ${analysis.prediction}, mapped the affected vehicle function to ${profile.component}, and raised an alert with ${confidence} confidence.`
+      : "No simulated attack is active. Start an attack scenario to observe CAN traffic classification, ECU mapping, vehicle-function impact, and response generation.",
+    futureImpact: detected
+      ? profile.futureImpact
+      : ["If an attack is launched, suspicious CAN frames will be classified.", "The target ECU and component will be highlighted.", "Risk, countermeasure, and recovery guidance will be generated."],
+    countermeasures: detected ? profile.countermeasures : ["Run only simulated lab traffic.", "Confirm backend and ML model readiness.", "Start a controlled attack scenario."],
+    recovery: detected ? profile.recovery : ["Stop the stream after demonstration.", "Clear or export attack logs as required.", "Return the digital twin to baseline monitoring."],
+    executiveSummary: detected
+      ? `${titleCase(analysis.severity || profile.severity)} attack simulation detected targeting ${profile.affectedEcu}. The IDS mapped impact to ${profile.component}, assessed overall threat at ${overall}/100, and generated countermeasure and recovery actions.`
+      : "The vehicle cyber-operations dashboard is in a healthy monitoring state. Select a simulated attack to generate impact intelligence, risk scores, and response guidance.",
+    progression: buildProgression(detected, profile, analysis, frame),
+    scores: [
+      { label: "Technical Risk", value: technical },
+      { label: "Safety Risk", value: safety },
+      { label: "Operational Risk", value: operational },
+      { label: "Overall Threat", value: overall },
+    ],
+  };
+}
+
+function attackProfile(prediction = "", affectedEcu = "") {
+  const attack = String(prediction).toLowerCase();
+  const ecu = String(affectedEcu).toLowerCase();
+
+  if (attack.includes("rpm") || ecu.includes("engine")) {
+    return {
+      attackName: "RPM Spoofing Signal Attack",
+      category: "Spoofing",
+      severity: "High",
+      affectedEcu: "Engine ECU",
+      component: "Engine System / RPM Control",
+      baseScore: 76,
+      technicalBias: 9,
+      safetyBias: 13,
+      operationalBias: 6,
+      effects: ["RPM gauge fluctuation", "Incorrect engine-state reporting", "Powertrain plausibility mismatch", "Driver warning inconsistency"],
+      futureImpact: ["Additional powertrain messages may become untrusted", "Engine-state decisions may degrade", "Driver warnings may become unreliable", "Risk may increase if spoofing persists"],
+      countermeasures: ["Cross-check RPM with crankshaft and throttle sensors", "Reject impossible RPM jumps", "Enable powertrain message authentication", "Apply IDS filtering for repeated RPM anomalies"],
+      recovery: ["Stop malicious RPM traffic", "Restore normal CAN communication", "Reinitialize affected ECU state", "Verify powertrain sensor integrity"],
+    };
+  }
+
+  if (attack.includes("gear") || ecu.includes("transmission")) {
+    return {
+      attackName: "Gear State Spoofing Attack",
+      category: "Spoofing",
+      severity: "High",
+      affectedEcu: "Transmission ECU",
+      component: "Transmission System / Gearbox",
+      baseScore: 74,
+      technicalBias: 8,
+      safetyBias: 12,
+      operationalBias: 10,
+      effects: ["Incorrect gear-state reporting", "Unsafe transition interpretation", "Drivetrain logic confusion", "Diagnostic mismatch"],
+      futureImpact: ["Transmission state may remain untrusted", "Shift-related signals may degrade", "Downstream ECUs may receive inconsistent state", "Operational risk may rise under continued spoofing"],
+      countermeasures: ["Validate gear state against speed and RPM", "Block impossible gear transitions", "Authenticate drivetrain messages", "Monitor repeated gear-state CAN IDs"],
+      recovery: ["Stop malicious gear-state traffic", "Restore trusted drivetrain state", "Reinitialize transmission ECU", "Review shift-state evidence logs"],
+    };
+  }
+
+  if (attack.includes("fuzzy") || ecu.includes("vehicle network")) {
+    return {
+      attackName: "Fuzzy CAN Message Injection",
+      category: "Fuzzing",
+      severity: "High",
+      affectedEcu: "Body Control Module",
+      component: "Vehicle Network / Body Control Domain",
+      baseScore: 72,
+      technicalBias: 12,
+      safetyBias: 6,
+      operationalBias: 9,
+      effects: ["Malformed CAN IDs", "Unexpected payload patterns", "Undefined controller behavior", "Diagnostic noise across ECUs"],
+      futureImpact: ["Additional CAN messages may be affected", "Unknown ECUs may respond unpredictably", "Network evidence volume may increase", "Risk may escalate if fuzzing reaches safety domains"],
+      countermeasures: ["Drop unknown CAN IDs", "Enable gateway filtering", "Increase anomaly logging", "Quarantine the suspicious transmitter"],
+      recovery: ["Stop malformed traffic", "Restore normal CAN communication", "Run diagnostics for probed ECUs", "Generate forensic report from logs"],
+    };
+  }
+
+  if (attack.includes("brake")) {
+    return {
+      attackName: "Brake CAN Message Injection",
+      category: "Injection",
+      severity: "Critical",
+      affectedEcu: "Brake ECU",
+      component: "ABS Braking System",
+      baseScore: 86,
+      technicalBias: 7,
+      safetyBias: 15,
+      operationalBias: 8,
+      effects: ["Delayed braking response", "Incorrect brake status reporting", "Driver confusion", "Increased stopping-distance risk"],
+      futureImpact: ["Safety-related vehicle functions may degrade", "Driver warnings may become unreliable", "Stopping-distance risk may increase", "Critical safety containment may be required"],
+      countermeasures: ["Isolate suspicious CAN traffic", "Validate message authentication", "Enable brake ECU anomaly monitoring", "Apply CAN IDS filtering rules"],
+      recovery: ["Stop malicious traffic", "Restore normal CAN communication", "Reinitialize Brake ECU", "Verify ABS integrity"],
+    };
+  }
+
+  return {
+    attackName: attack.includes("dos") ? "Gateway DoS Flooding Attack" : "CAN Gateway Intrusion Attempt",
+    category: attack.includes("dos") ? "DoS" : "ECU Manipulation",
+    severity: attack.includes("dos") ? "Critical" : "High",
+    affectedEcu: "Gateway ECU",
+    component: "Central CAN Gateway",
+    baseScore: attack.includes("dos") ? 82 : 70,
+    technicalBias: 12,
+    safetyBias: 9,
+    operationalBias: 14,
+    effects: ["CAN bus congestion", "Delayed ECU communication", "Gateway overload", "Safety-critical traffic may be hidden"],
+    futureImpact: ["Additional CAN messages may be delayed", "Safety-related functions may lose timely communication", "Network availability may degrade", "Risk level may increase under sustained traffic"],
+    countermeasures: ["Rate limit excessive traffic", "Enable gateway filtering", "Block abnormal CAN IDs", "Activate emergency IDS rules"],
+    recovery: ["Stop malicious traffic", "Restore normal CAN bandwidth", "Reinitialize gateway monitoring", "Analyze attack logs and update IDS signatures"],
+  };
+}
+
+function buildProgression(detected, profile, analysis, frame) {
+  return [
+    {
+      title: "Attack Entered CAN Network",
+      detail: detected ? `CAN ${frame.can_id} entered the simulated bus.` : "Waiting for simulated traffic.",
+      active: detected,
+    },
+    {
+      title: "Malicious Frames Detected",
+      detail: detected ? `${analysis.prediction} pattern classified by the IDS.` : "IDS is monitoring.",
+      active: detected,
+    },
+    {
+      title: "Target ECU Identified",
+      detail: detected ? profile.affectedEcu : "No target ECU yet.",
+      active: detected,
+    },
+    {
+      title: "Vehicle Function Impacted",
+      detail: detected ? profile.component : "Digital twin remains healthy.",
+      active: detected,
+    },
+    {
+      title: "IDS Triggered",
+      detail: detected ? "Alert generated with evidence and confidence score." : "No alert generated.",
+      active: detected,
+    },
+    {
+      title: "Countermeasure Activated",
+      detail: detected ? profile.countermeasures[0] : "Response engine standing by.",
+      active: detected,
+    },
+  ];
+}
+
+function clampScore(value) {
+  return Math.max(0, Math.min(100, value));
+}
+
+function riskLabel(score) {
+  if (score >= 85) return "Critical";
+  if (score >= 65) return "High";
+  if (score >= 40) return "Medium";
+  return "Low";
+}
+
+function titleCase(value) {
+  return String(value || "")
+    .split(/\\s+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(" ");
 }
 
 function buildTriage(risk, latestAlert, historyStats) {
@@ -1572,6 +2479,179 @@ function ScenarioFact({ label, value }) {
       <strong>{value}</strong>
     </div>
   );
+}
+
+function DinguAssistant({
+  open,
+  messages,
+  input,
+  status,
+  listening,
+  voiceStatus,
+  onToggle,
+  onClose,
+  onInput,
+  onSubmit,
+  onQuickPrompt,
+  onClear,
+  onVoiceInput,
+}) {
+  const messagesRef = useRef(null);
+
+  useEffect(() => {
+    if (!open || !messagesRef.current) return;
+    messagesRef.current.scrollTop = messagesRef.current.scrollHeight;
+  }, [messages, open]);
+
+  return (
+    <aside className={`dingu-assistant ${open ? "open" : ""}`} aria-label="Dingu project assistant">
+      {open ? (
+        <section className="dingu-panel">
+          <div className="dingu-header">
+            <div>
+              <span>Dingu</span>
+              <strong>Project Assistant</strong>
+              <small>{status}</small>
+            </div>
+            <div className="dingu-header-actions">
+              <button className="dingu-icon-button" onClick={onClear} title="Clear Dingu chat">
+                <Eraser size={17} />
+              </button>
+              <button className="dingu-icon-button" onClick={onClose} title="Close Dingu">
+                <X size={18} />
+              </button>
+            </div>
+          </div>
+          <div className="dingu-quick-prompts">
+            {DINGU_QUICK_PROMPTS.map((prompt) => (
+              <button type="button" key={prompt} onClick={() => onQuickPrompt(prompt)}>
+                {prompt}
+              </button>
+            ))}
+          </div>
+          <div className="dingu-messages" ref={messagesRef}>
+            {messages.map((message, index) => (
+              <div className={`dingu-message ${message.role}`} key={`${message.role}-${index}`}>
+                {message.text}
+              </div>
+            ))}
+          </div>
+          <form className="dingu-form" onSubmit={onSubmit}>
+            <input
+              value={input}
+              onChange={(event) => onInput(event.target.value)}
+              placeholder="Ask about this project"
+              aria-label="Ask Dingu about this project"
+            />
+            <button
+              className={`dingu-voice-button ${listening ? "listening" : ""}`}
+              type="button"
+              onClick={onVoiceInput}
+              title={listening ? "Stop listening" : "Ask Dingu by voice"}
+              aria-label={listening ? "Stop Dingu voice input" : "Start Dingu voice input"}
+            >
+              {listening ? <MicOff size={18} /> : <Mic size={18} />}
+            </button>
+            <button type="submit" title="Send question">
+              <Send size={18} />
+            </button>
+          </form>
+          {voiceStatus ? <div className="dingu-voice-status">{voiceStatus}</div> : null}
+        </section>
+      ) : null}
+      <button className="dingu-launcher" onClick={onToggle} title="Ask Dingu">
+        <Bot size={24} />
+        <span>Dingu</span>
+      </button>
+    </aside>
+  );
+}
+
+function speakDinguAnswer(answer) {
+  if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(answer);
+  utterance.lang = "en-US";
+  utterance.rate = 0.95;
+  utterance.pitch = 1;
+  window.speechSynthesis.speak(utterance);
+}
+
+function answerDinguQuestion(question, context) {
+  const text = question.toLowerCase();
+  const attackCount = context.stats.attacks;
+  const frameCount = context.stats.total;
+  const storedCount = context.historyStats?.total_attacks || 0;
+  const latestAlert = context.alerts[0]?.analysis;
+  const selectedEvidence = context.selectedEvidence;
+
+  if (matchesAny(text, ["what changed", "noticeable", "new feature", "features", "improved", "better"])) {
+    return "Recent project additions include the AI Incident Analyst panel and this Dingu assistant. The analyst panel turns stored attack evidence into a summary, confidence note, and response actions. Dingu gives project-specific help from the floating bottom-right chat.";
+  }
+
+  if (matchesAny(text, ["architecture", "structure", "flow", "pipeline", "how it works"])) {
+    return "Project flow: archive CAN files feed the simulator, the trained Random Forest classifies each frame, FastAPI streams results over WebSocket, the risk engine scores live behavior, SQLite stores attack evidence, the dashboard visualizes impact, and the AI analyst/Dingu explain the incident workflow.";
+  }
+
+  if (matchesAny(text, ["run", "start", "terminal", "command", "launch"])) {
+    return "Start the backend with: cd /home/haricharan/ecu_lab && source .venv/bin/activate && uvicorn src.backend.app:app --reload --host 127.0.0.1 --port 8000. Start the frontend with: cd /home/haricharan/ecu_lab/frontend && npm run dev. Then open the Vite URL, usually http://127.0.0.1:5173 or 5174.";
+  }
+
+  if (matchesAny(text, ["dataset", "archive", "train", "trained", "car hacking"])) {
+    return "The project uses the archive directory as the Kaggle Car Hacking Dataset source: DoS_dataset.csv, Fuzzy_dataset.csv, RPM_dataset.csv, gear_dataset.csv, and normal_run_data.txt. The Random Forest model is trained by src/ml/train_baseline.py and saved to models/can_ids_random_forest.joblib.";
+  }
+
+  if (matchesAny(text, ["model", "ml", "random forest", "classifier", "prediction"])) {
+    return "The ML layer is a scikit-learn pipeline with StandardScaler and RandomForestClassifier. It classifies each CAN frame as Normal, DoS, Fuzzy, RPM Spoofing, or Gear Spoofing, then attaches confidence, decision margin, affected ECU, severity, and mitigation guidance.";
+  }
+
+  if (matchesAny(text, ["ai", "analyst", "summary", "dingu"])) {
+    return "The AI integration has two parts: the AI Incident Analyst panel summarizes stored evidence into an incident assessment, and Dingu answers project questions in this chat. Both are local and deterministic, so they do not require an external API key.";
+  }
+
+  if (matchesAny(text, ["scenario", "mixed", "dos", "fuzzy", "rpm", "gear", "baseline"])) {
+    return "Available scenarios are normal, dos, fuzzy, rpm, gear, and mixed. Baseline uses normal traffic. DoS targets the Gateway ECU, Fuzzy targets the Vehicle Network or Gateway, RPM Spoofing targets the Engine ECU, Gear Spoofing targets the Transmission ECU, and Mixed Incident runs multiple attack types.";
+  }
+
+  if (matchesAny(text, ["risk", "score", "level", "driver"])) {
+    return `The live risk score combines severity, affected ECU, recent attack rate, stream attack rate, and repeated malicious CAN IDs. Right now the dashboard shows ${context.risk.score}/100 (${context.risk.level}) with ${context.risk.recent_attack_rate}% recent attack rate.`;
+  }
+
+  if (matchesAny(text, ["current", "status", "now", "live", "session"])) {
+    return `Current session: backend status is ${context.systemStatus.api}, stream status is ${context.status}, scenario is ${context.scenario}, frames processed are ${frameCount}, live attacks are ${attackCount}, stored attacks are ${storedCount}, and current risk is ${context.risk.score}/100 (${context.risk.level}).`;
+  }
+
+  if (matchesAny(text, ["selected", "detail", "drilldown", "payload", "can id"])) {
+    if (!selectedEvidence) {
+      return "No evidence row is selected yet. Click an Attack Timeline item or Stored Attack History row to inspect CAN ID, payload, confidence, decision margin, ECU, severity, and mitigation.";
+    }
+    return `Selected evidence: ${selectedEvidence.prediction} from ${selectedEvidence.source}, CAN ID ${selectedEvidence.canId}, payload ${selectedEvidence.payload}, confidence ${selectedEvidence.confidence}, affected ECU ${selectedEvidence.affectedEcu}, mitigation: ${selectedEvidence.mitigation}`;
+  }
+
+  if (matchesAny(text, ["latest", "attack", "alert", "ecu", "mitigation"])) {
+    if (!latestAlert) {
+      return "There is no live attack alert selected yet. Start DoS Surge, Mixed Incident, Powertrain, or Transmission to generate malicious events and mitigation guidance.";
+    }
+    return `Latest live attack: ${latestAlert.prediction} affecting ${latestAlert.affected_ecu}. Severity is ${latestAlert.severity}, confidence is ${formatConfidence(latestAlert.confidence)}, and mitigation is: ${latestAlert.mitigation}`;
+  }
+
+  if (matchesAny(text, ["export", "report", "csv", "json", "evidence", "history"])) {
+    return "Stored Attack History supports filtering by attack, ECU, scenario, severity, confidence, ambiguity, and search text. Use CSV or JSON export to download the filtered evidence report from /api/attacks/report.";
+  }
+
+  if (matchesAny(text, ["endpoint", "api", "backend", "websocket", "ws"])) {
+    return "Main backend endpoints are /health, /api/model, /api/scenarios, /api/attacks, /api/attacks/stats, /api/attacks/report, /api/ai/incident-summary, and the WebSocket /ws/can?scenario=mixed&speed=20&limit=200.";
+  }
+
+  if (matchesAny(text, ["demo", "presentation", "show", "guide"])) {
+    return "For the demo: confirm setup readiness, run Baseline to show clean traffic, run Mixed Incident or DoS Surge, click an Attack Timeline item for evidence, then export CSV or JSON from Stored Attack History.";
+  }
+
+  return "I can answer project-specific questions about setup commands, the archive dataset, ML model, attack scenarios, risk scoring, AI analyst panel, APIs, evidence export, and the current live session. Try asking: what dataset trained the model, what does mixed scenario do, or what is the current risk?";
+}
+
+function matchesAny(text, keywords) {
+  return keywords.some((keyword) => text.includes(keyword));
 }
 
 createRoot(document.getElementById("root")).render(

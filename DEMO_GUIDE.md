@@ -52,7 +52,7 @@ curl http://127.0.0.1:8000/api/scenarios
 
 Expected readiness signals:
 
-- `/health` returns `status: ok` and phase `23-presentation-readiness`.
+- `/health` returns `status: ok` and phase `24-submission-ready`.
 - `/api/model` returns the trained model path and attack types.
 - `/api/scenarios` returns `normal`, `dos`, `fuzzy`, `rpm`, `gear`, and `mixed`.
 - The dashboard setup panel shows backend and model readiness.

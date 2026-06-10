@@ -541,7 +541,7 @@ Current API phase:
 
 ```text
 GET http://127.0.0.1:8000/health
-phase: 23-presentation-readiness
+phase: 24-submission-ready
 ```
 
 Pre-demo verification:
@@ -551,3 +551,167 @@ python3 -m compileall src
 cd frontend
 npm run build
 ```
+
+## Phase 24: Submission-Ready AI Assistant API
+
+Phase 24 finalizes the project for review by exposing the project-only Dingu assistant through the backend API and aligning the health status with the final submission state.
+
+Current health response:
+
+```text
+GET http://127.0.0.1:8000/health
+status: ok
+phase: 24-submission-ready
+```
+
+Dingu project assistant endpoint:
+
+```text
+POST http://127.0.0.1:8000/api/ai/dingu
+```
+
+Example request:
+
+```json
+{
+  "question": "How do I run the project?",
+  "context": {
+    "scenario": "mixed",
+    "status": "disconnected"
+  }
+}
+```
+
+Example response fields:
+
+```text
+answer
+sources
+in_scope
+```
+
+Final submission highlights:
+
+```text
+Random Forest CAN attack classifier
+FastAPI REST API and WebSocket stream
+Live risk scoring
+Attack-to-ECU and attack-to-car-part mapping
+Rolls-Royce-style full-dashboard vehicle impact map
+BMW M4-style attack start page hero visual
+SQLite attack evidence history
+CSV and JSON report export
+Confidence, probability, and ambiguity evidence
+AI incident analyst summary
+Dingu project assistant
+Executive demo guide
+```
+
+Final verification commands:
+
+```bash
+cd /home/haricharan/ecu_lab
+source .venv/bin/activate
+python3 -m compileall src
+```
+
+```bash
+cd /home/haricharan/ecu_lab/frontend
+npm run build
+```
+
+## Remote Deployment For External Reviewers
+
+`127.0.0.1` only works on the same machine. To let someone far away open the project, deploy the FastAPI backend first, then deploy the React frontend with the public backend URL.
+
+### Backend Host
+
+Use a Python web host such as Render, Railway, Fly.io, or another service that supports FastAPI and WebSockets.
+
+Render-compatible config is included in:
+
+```text
+render.yaml
+```
+
+Backend start command:
+
+```bash
+uvicorn src.backend.app:app --host 0.0.0.0 --port $PORT
+```
+
+Backend build command:
+
+```bash
+pip install -r requirements.txt
+```
+
+After deployment, verify:
+
+```text
+https://YOUR-BACKEND-URL/health
+```
+
+Expected response:
+
+```json
+{"status":"ok","phase":"24-submission-ready"}
+```
+
+### Frontend Host: Vercel Or Netlify
+
+Frontend deployment files are included:
+
+```text
+frontend/vercel.json
+frontend/netlify.toml
+frontend/.env.example
+```
+
+Set these frontend environment variables in Vercel or Netlify:
+
+```text
+VITE_API_BASE_URL=https://YOUR-BACKEND-URL
+VITE_WS_BASE_URL=wss://YOUR-BACKEND-URL
+```
+
+If the backend host provides a URL like:
+
+```text
+https://can-ids-backend.onrender.com
+```
+
+then set:
+
+```text
+VITE_API_BASE_URL=https://can-ids-backend.onrender.com
+VITE_WS_BASE_URL=wss://can-ids-backend.onrender.com
+```
+
+### Backend CORS
+
+The backend already allows Vercel and Netlify preview domains. For a custom frontend domain, set this backend environment variable:
+
+```text
+FRONTEND_ORIGINS=https://your-frontend-domain.com
+```
+
+Multiple origins can be comma-separated.
+
+### Local Frontend Build Check
+
+```bash
+cd /home/haricharan/ecu_lab/frontend
+npm run build
+```
+
+### Hosted Demo Fallback
+
+The local project uses the trained model and Kaggle archive files when they are present. For remote review deployments, the backend also includes a lightweight fallback mode:
+
+```text
+If archive files are missing -> stream built-in demo CAN frames.
+If models/can_ids_random_forest.joblib is missing -> classify by demo scenario label.
+```
+
+This keeps the remote demo usable without uploading the 900 MB local `archive/` directory. Local development and final offline evaluation should still use the trained model and dataset files when available.

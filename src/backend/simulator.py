@@ -23,6 +23,14 @@ STREAM_FILES = {
 
 ATTACK_WARMUP_FRAMES = 3
 
+DEMO_PAYLOADS = {
+    "Normal": ["00", "12", "00", "00", "00", "00", "00", "00"],
+    "DoS": ["FF", "FF", "FF", "FF", "00", "00", "00", "00"],
+    "Fuzzy": ["A1", "3C", "7F", "22", "9B", "04", "D0", "11"],
+    "RPM Spoofing": ["02", "10", "7D", "00", "00", "00", "00", "00"],
+    "Gear Spoofing": ["04", "02", "00", "00", "00", "00", "00", "00"],
+}
+
 
 def _csv_row_to_frame(row: list[str], fallback_attack_label: str, sequence: int) -> dict[str, Any] | None:
     values = [value.strip() for value in row if value and value.strip()]
@@ -101,6 +109,35 @@ def _iter_normal_frames(path: Path, limit: int | None) -> Iterator[dict[str, Any
                 break
 
 
+def _iter_demo_frames(label: str, limit: int | None) -> Iterator[dict[str, Any]]:
+    """Fallback stream for hosted demos when large local datasets are absent."""
+
+    total = limit or 200
+    payload = DEMO_PAYLOADS.get(label, DEMO_PAYLOADS["Normal"])
+    can_id_by_label = {
+        "Normal": "120",
+        "DoS": "000",
+        "Fuzzy": "7DF",
+        "RPM Spoofing": "316",
+        "Gear Spoofing": "43F",
+    }
+    for sequence in range(1, total + 1):
+        source_label = "Normal" if label == "Normal" or sequence <= ATTACK_WARMUP_FRAMES else label
+        frame_payload = DEMO_PAYLOADS.get(source_label, payload)
+        frame = {
+            "sequence": sequence,
+            "timestamp": str(sequence / 1000),
+            "can_id": can_id_by_label.get(source_label, "7DF"),
+            "dlc": "8",
+            "flag": "R" if source_label == "Normal" else "T",
+            "source_label": source_label,
+            "payload": frame_payload,
+        }
+        for idx in range(8):
+            frame[f"data_{idx}"] = frame_payload[idx]
+        yield frame
+
+
 def iter_frames(scenario: str, limit: int | None = None) -> Iterator[dict[str, Any]]:
     scenario_key = scenario.lower()
     if scenario_key == "mixed":
@@ -117,7 +154,8 @@ def iter_frames(scenario: str, limit: int | None = None) -> Iterator[dict[str, A
     filename, label = STREAM_FILES[scenario_key]
     path = DATASET_DIR / filename
     if not path.exists():
-        raise FileNotFoundError(f"Missing dataset file: {path}")
+        yield from _iter_demo_frames(label, limit)
+        return
 
     if filename.endswith(".txt"):
         yield from _iter_normal_frames(path, limit)
